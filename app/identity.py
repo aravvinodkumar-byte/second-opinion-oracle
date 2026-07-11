@@ -30,12 +30,19 @@ def generate_keypair() -> tuple[str, str]:
 
 
 def canonical_review(agent_id: str, rating: int, comment: str) -> bytes:
-    """Deterministic bytes that a reviewer signs. Keys sorted, no whitespace."""
+    """Deterministic bytes that a reviewer signs. Keys sorted, no whitespace.
+
+    ensure_ascii=False so the UTF-8 bytes match a browser's JSON.stringify
+    (which never \\u-escapes non-ASCII). Without this, a review whose comment
+    contains any non-ASCII character — an em dash, accent, or emoji — would
+    sign differently in the browser than on the server and fail to verify.
+    """
     return json.dumps(
         {"agent_id": agent_id, "comment": comment, "rating": rating},
         sort_keys=True,
         separators=(",", ":"),
-    ).encode()
+        ensure_ascii=False,
+    ).encode("utf-8")
 
 
 def sign(private_key_hex: str, message: bytes) -> str:
