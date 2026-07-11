@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Second Opinion — agent reputation oracle</title>
+<style>
+  :root {
+    --bg: #0f1220; --card: #191d2e; --fg: #e7e9f3; --muted: #9aa0b4;
+    --line: #2a2f45; --accent: #7c9cff; --good: #35c17f; --warn: #e9b949; --bad: #ef5d6a;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f5f6fb; --card:#fff; --fg:#1a1d29; --muted:#5b6070; --line:#e2e5ef; --accent:#3a5bff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 1.7rem; margin: 0 0 4px; }
+  .tag { color: var(--muted); margin: 0 0 28px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:20px; }
+  h2 { font-size: 1rem; margin: 0 0 14px; letter-spacing:.02em; text-transform:uppercase; color:var(--muted); }
+  label { display:block; font-size:.85rem; color:var(--muted); margin:10px 0 4px; }
+  input, textarea, select { width:100%; padding:10px 12px; border-radius:9px; border:1px solid var(--line);
+    background:var(--bg); color:var(--fg); font:inherit; }
+  textarea { resize:vertical; min-height:52px; }
+  .row { display:flex; gap:12px; } .row > * { flex:1; }
+  button { margin-top:14px; padding:11px 16px; border:0; border-radius:9px; background:var(--accent);
+    color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  button.secondary { background:transparent; border:1px solid var(--line); color:var(--fg); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .verdict { display:inline-block; padding:3px 12px; border-radius:999px; font-weight:700; font-size:.8rem; letter-spacing:.03em; text-transform:uppercase; }
+  .v-trusted{background:rgba(53,193,127,.15);color:var(--good);} .v-caution{background:rgba(233,185,73,.15);color:var(--warn);}
+  .v-avoid{background:rgba(239,93,106,.15);color:var(--bad);} .v-unknown{background:var(--line);color:var(--muted);}
+  .score { font-size:2.4rem; font-weight:800; line-height:1; }
+  .meta { color:var(--muted); font-size:.9rem; }
+  .review { border-top:1px solid var(--line); padding:10px 0; }
+  .review:first-child { border-top:0; }
+  .badge { font-size:.72rem; padding:1px 7px; border-radius:6px; background:rgba(124,156,255,.15); color:var(--accent); margin-left:6px; }
+  .badge.unverified { background:var(--line); color:var(--muted); }
+  .stars { color:var(--warn); letter-spacing:2px; }
+  .note { font-size:.82rem; color:var(--muted); margin-top:10px; }
+  .ok { color: var(--good); } .err { color: var(--bad); }
+  code { background:var(--bg); padding:1px 6px; border-radius:5px; border:1px solid var(--line); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Second Opinion</h1>
+  <p class="tag">An agent trust/reputation oracle · check before you trust, sign after you transact.</p>
+
+  <div class="card">
+    <h2>Check reputation</h2>
+    <label for="agent">Agent ID</label>
+    <div class="row">
+      <input id="agent" value="agent://acme-pay" spellcheck="false">
+      <button id="checkBtn" style="flex:0 0 auto; margin-top:0;">Check</button>
+    </div>
+    <div id="repResult" style="margin-top:16px;"></div>
+    <div id="reviewsResult"></div>
+  </div>
+
+  <div class="card">
+    <h2>Leave a review</h2>
+    <div class="row">
+      <div>
+        <label for="rAgent">Agent ID</label>
+        <input id="rAgent" value="agent://acme-pay" spellcheck="false">
+      </div>
+      <div style="flex:0 0 110px;">
+        <label for="rRating">Rating</label>
+        <select id="rRating">
+          <option>5</option><option>4</option><option>3</option><option>2</option><option>1</option>
+        </select>
+      </div>
+    </div>
+    <label for="rComment">Comment</label>
+    <textarea id="rComment" placeholder="How did the transaction go?">Clean, fast settlement.</textarea>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:12px;">
+      <input type="checkbox" id="rSign" style="width:auto;" checked>
+      <span>Sign this review with a fresh ed25519 identity (verified badge)</span>
+    </label>
+    <button id="submitBtn">Submit review</button>
+    <div id="submitResult" class="note"></div>
+  </div>
+
+  <p class="note">API: <code>/health</code> · <code>/reputation/{agent_id}</code> · <code>/reviews/{agent_id}</code> · <code>/review</code> · interactive docs at <code>/docs</code></p>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const enc = new TextEncoder();
+const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+const ed25519Supported = (async () => {
+  try { await crypto.subtle.generateKey({name:"Ed25519"}, true, ["sign","verify"]); return true; }
+  catch { return false; }
+})();
+
+function canonical(agent_id, rating, comment) {
+  // Must match the server: keys sorted, no whitespace.
+  return enc.encode(JSON.stringify({agent_id, comment, rating}));
+}
+function stars(n){ return "★".repeat(n) + "☆".repeat(5-n); }
+
+async function checkReputation() {
+  const agent = $("agent").value.trim();
+  $("repResult").innerHTML = "<span class='meta'>Loading…</span>";
+  $("reviewsResult").innerHTML = "";
+  try {
+    const rep = await (await fetch("/reputation/" + agent)).json();
+    const v = rep.verdict;
+    const scoreTxt = rep.score === null ? "—" : rep.score;
+    $("repResult").innerHTML = `
+      <div style="display:flex;align-items:center;gap:16px;">
+        <div class="score">${scoreTxt}<span class="meta" style="font-size:1rem;">/100</span></div>
+        <span class="verdict v-${v}">${v}</span>
+      </div>
+      <p class="meta" style="margin:8px 0 0;">${rep.summary}</p>`;
+    const data = await (await fetch("/reviews/" + agent)).json();
+    if (data.reviews.length) {
+      $("reviewsResult").innerHTML = "<h2 style='margin-top:18px;'>Reviews</h2>" + data.reviews.map(r => `
+        <div class="review">
+          <div><span class="stars">${stars(r.rating)}</span>
+            <span class="badge ${r.verified ? "" : "unverified"}">${r.verified ? "verified" : "unsigned"}</span></div>
+          <div>${r.comment ? r.comment.replace(/</g,"&lt;") : "<span class='meta'>(no comment)</span>"}</div>
+          <div class="meta">${r.reviewer_id}</div>
+        </div>`).join("");
+    }
+  } catch (e) { $("repResult").innerHTML = "<span class='err'>Error: " + e.message + "</span>"; }
+}
+
+async function submitReview() {
+  const agent_id = $("rAgent").value.trim();
+  const rating = parseInt($("rRating").value, 10);
+  const comment = $("rComment").value;
+  const sign = $("rSign").checked;
+  $("submitResult").textContent = "Submitting…";
+  $("submitBtn").disabled = true;
+  try {
+    let body = { agent_id, rating, comment };
+    if (sign && await ed25519Supported) {
+      const kp = await crypto.subtle.generateKey({name:"Ed25519"}, true, ["sign","verify"]);
+      const pub = await crypto.subtle.exportKey("raw", kp.publicKey);
+      const sig = await crypto.subtle.sign({name:"Ed25519"}, kp.privateKey, canonical(agent_id, rating, comment));
+      body.public_key = hex(pub);
+      body.signature = hex(sig);
+    } else {
+      body.reviewer_id = "agent://web-ui";
+    }
+    const res = await fetch("/review", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.detail || "request failed");
+    $("submitResult").innerHTML = `<span class="ok">Accepted (${out.review.verified ? "verified ✓" : "unsigned"}). New verdict: <b>${out.reputation.verdict}</b>, score ${out.reputation.score}.</span>`;
+    $("agent").value = agent_id;
+    checkReputation();
+  } catch (e) {
+    $("submitResult").innerHTML = "<span class='err'>Error: " + e.message + "</span>";
+  } finally { $("submitBtn").disabled = false; }
+}
+
+$("checkBtn").onclick = checkReputation;
+$("submitBtn").onclick = submitReview;
+ed25519Supported.then(ok => { if (!ok) { $("rSign").checked = false; $("rSign").disabled = true;
+  $("rSign").parentElement.querySelector("span").textContent = "Signing unavailable in this browser — review will be unsigned"; }});
+checkReputation();
+</script>
+</body>
+</html>

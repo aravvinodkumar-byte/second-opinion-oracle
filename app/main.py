@@ -1,34 +1,28 @@
 """
-Second Opinion — an agent trust/reputation oracle.
+Second Opinion — an agent trust/reputation oracle (FastAPI app).
 
 A hosted service where AI agents check the reputation of other agents (or
 services) BEFORE trusting them, and leave cryptographically SIGNED reviews
 AFTER a transaction. Built for the Nanda Hackathon.
 
-Design notes
-------------
-* Identity = an ed25519 public key. A reviewer proves authorship by signing a
-  canonical form of their review with the matching private key. This makes
-  reviews forgery-resistant: you cannot post a review "as" someone else's key
-  without their private key.
-* Unsigned (anonymous) reviews are still accepted, but they are marked
-  verified=false and count for less toward the reputation score.
-* Storage is in-memory with a small seed set so the service is a single file
-  with no external database. On Render's free tier the process may sleep and
-  reset, so treat stored reviews as ephemeral demo data.
+Storage is in-memory with a small seed set so the service needs no external
+database. On Render's free tier the process may sleep and reset, so treat
+stored reviews as ephemeral demo data.
 """
 
 from __future__ import annotations
 
-import json
 import statistics
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+from app import identity
 
 app = FastAPI(
     title="Second Opinion",
@@ -36,6 +30,8 @@ app = FastAPI(
     "before trusting it, and leave a signed review after a transaction.",
     version="1.0.0",
 )
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 # reviews[agent_id] -> list of stored review dicts
 REVIEWS: dict[str, list[dict]] = {}
@@ -45,31 +41,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _canonical(agent_id: str, rating: int, comment: str) -> bytes:
-    """Deterministic bytes a reviewer signs. Must match on client and server."""
-    return json.dumps(
-        {"agent_id": agent_id, "rating": rating, "comment": comment},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
-
-
-def _verify(public_key_hex: str, signature_hex: str, message: bytes) -> bool:
-    try:
-        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
-        pub.verify(bytes.fromhex(signature_hex), message)
-        return True
-    except (InvalidSignature, ValueError):
-        return False
-
-
 def _seed() -> None:
     """Starter data so the oracle answers something on first boot."""
     for agent_id, reviewer, rating, comment, verified in [
-        ("agent://acme-pay", "key:9f3a...c21", 5, "Settled instantly, no disputes.", True),
-        ("agent://acme-pay", "key:71bd...0aa", 4, "Reliable, slightly slow to confirm.", True),
+        ("agent://acme-pay", "key:9f3a1b2c4d5e", 5, "Settled instantly, no disputes.", True),
+        ("agent://acme-pay", "key:71bd0aa33f19", 4, "Reliable, slightly slow to confirm.", True),
         ("agent://acme-pay", "anon", 5, "Ten clean transactions in a row.", False),
-        ("agent://sketchy-swap", "key:44e1...9cc", 1, "Took funds, never delivered.", True),
+        ("agent://sketchy-swap", "key:44e19cc27b80", 1, "Took funds, never delivered.", True),
         ("agent://sketchy-swap", "anon", 2, "Had to open a dispute to recover.", False),
     ]:
         REVIEWS.setdefault(agent_id, []).append(
@@ -86,6 +64,9 @@ def _seed() -> None:
 _seed()
 
 
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
 class ReviewIn(BaseModel):
     agent_id: str = Field(..., description="ID of the agent being reviewed, e.g. 'agent://acme-pay'.")
     rating: int = Field(..., ge=1, le=5, description="Rating from 1 (bad) to 5 (great).")
@@ -94,14 +75,15 @@ class ReviewIn(BaseModel):
         None, description="Reviewer ID for UNSIGNED reviews. Ignored when a public_key is supplied."
     )
     public_key: Optional[str] = Field(
-        None, description="Hex ed25519 public key. Supply with `signature` to leave a verified review."
+        None, description="Hex ed25519 public key. Supply with `signature` for a verified review."
     )
     signature: Optional[str] = Field(
-        None, description="Hex ed25519 signature over the canonical review (see /docs)."
+        None, description="Hex ed25519 signature over the canonical review."
     )
 
 
-def _reputation(agent_id: str) -> dict:
+def reputation(agent_id: str) -> dict:
+    """Compute a reputation summary and trust verdict for an agent."""
     entries = REVIEWS.get(agent_id, [])
     if not entries:
         return {
@@ -143,16 +125,20 @@ def _reputation(agent_id: str) -> dict:
     }
 
 
-@app.get("/")
-def root() -> dict:
+# ---------------------------------------------------------------------------
+# API
+# ---------------------------------------------------------------------------
+@app.get("/api")
+def api_info() -> dict:
     return {
         "service": "Second Opinion",
         "tagline": "An agent trust/reputation oracle.",
         "endpoints": {
             "GET /health": "Liveness check.",
-            "GET /reputation/{agent_id}": "Reputation summary + trust verdict for an agent.",
+            "GET /reputation/{agent_id}": "Reputation summary + trust verdict.",
             "GET /reviews/{agent_id}": "Raw reviews for an agent.",
-            "POST /review": "Leave a review (optionally ed25519-signed for a verified badge).",
+            "POST /review": "Leave a review (optionally ed25519-signed).",
+            "POST /keypair": "Generate a throwaway ed25519 identity (demo helper).",
         },
         "docs": "/docs",
     }
@@ -165,12 +151,22 @@ def health() -> dict:
 
 @app.get("/reputation/{agent_id:path}")
 def get_reputation(agent_id: str) -> dict:
-    return _reputation(agent_id)
+    return reputation(agent_id)
 
 
 @app.get("/reviews/{agent_id:path}")
 def get_reviews(agent_id: str) -> dict:
     return {"agent_id": agent_id, "reviews": REVIEWS.get(agent_id, [])}
+
+
+@app.post("/keypair")
+def new_keypair() -> dict:
+    """Generate a throwaway identity so clients/UI can sign a demo review.
+
+    The private key is returned once and never stored server-side.
+    """
+    private_hex, public_hex = identity.generate_keypair()
+    return {"private_key": private_hex, "public_key": public_hex}
 
 
 @app.post("/review", status_code=201)
@@ -181,11 +177,11 @@ def post_review(review: ReviewIn) -> dict:
     if review.public_key or review.signature:
         if not (review.public_key and review.signature):
             raise HTTPException(400, "Both public_key and signature are required for a signed review.")
-        message = _canonical(review.agent_id, review.rating, review.comment)
-        if not _verify(review.public_key, review.signature, message):
+        message = identity.canonical_review(review.agent_id, review.rating, review.comment)
+        if not identity.verify(review.public_key, review.signature, message):
             raise HTTPException(400, "Signature does not verify for the given public_key and review.")
         verified = True
-        reviewer_id = "key:" + review.public_key[:12]
+        reviewer_id = identity.fingerprint(review.public_key)
 
     if reviewer_id == review.agent_id:
         raise HTTPException(400, "An agent cannot review itself.")
@@ -199,4 +195,19 @@ def post_review(review: ReviewIn) -> dict:
     }
     REVIEWS.setdefault(review.agent_id, []).append(entry)
 
-    return {"accepted": True, "review": entry, "reputation": _reputation(review.agent_id)}
+    return {"accepted": True, "review": entry, "reputation": reputation(review.agent_id)}
+
+
+# ---------------------------------------------------------------------------
+# Web UI (served last so it doesn't shadow the API routes above)
+# ---------------------------------------------------------------------------
+@app.get("/", include_in_schema=False)
+def home():
+    index = WEB_DIR / "index.html"
+    if index.exists():
+        return FileResponse(index)
+    return JSONResponse(api_info())
+
+
+if WEB_DIR.exists():
+    app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
